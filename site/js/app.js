@@ -34,11 +34,8 @@ const loaders = {
   extras: () => import("./extras.js").then((m) => m.extraTools),
   more: () => import("./more.js").then((m) => m.moreTools),
 };
-const loadTool = async (tool) => {
-  const list = await loaders[tool.module]();
-  if (tool.backgroundRequests === false) await offlineSetup;
-  return list.find((item) => item.id === tool.id);
-};
+const loadTool = (tool) =>
+  loaders[tool.module]().then((list) => list.find((item) => item.id === tool.id));
 
 const bundledLibraries = {
   ocr: "tesseract.js (Apache-2.0); tesseract.js-core (Apache-2.0); English language data (Apache-2.0)",
@@ -52,7 +49,6 @@ const bundledLibraries = {
 let cleanup = null; // undoes whatever the current view set up
 let firstRoute = true;
 let traversing = false; // true when the visitor used back or forward
-let allowBackgroundRequests = true;
 let flightOrigin = null; // where the clicked tile was, so it can fly to the tool header
 const homeState = { q: "", category: "All", scroll: 0 };
 
@@ -556,19 +552,18 @@ function route() {
   cleanup = null;
   const hash = location.hash;
   const match = hash.match(/^#\/tool\/([^/?]+)/);
-  let id = "";
   if (/^#\/ai\/?(?:[?]|$)/.test(hash)) aiPage();
   else if (/^#\/licenses\/?(?:[?]|$)/.test(hash)) licenses();
   else if (/^#\/kit\/?(?:[?]|$)/.test(hash)) kit();
   else if (/^#\/privacy\/?(?:[?]|$)/.test(hash)) privacy();
   else if (match) {
+    let id = "";
     try {
       id = decodeURIComponent(match[1]);
     } catch (e) {}
     toolView(id);
   } else home();
-  allowBackgroundRequests = byId.get(id)?.backgroundRequests !== false;
-  if (allowBackgroundRequests) track(hash);
+  track(hash);
   firstRoute = false;
   traversing = false;
 }
@@ -792,29 +787,9 @@ handleCallback().then((signedIn) => { route(); if (signedIn) openPanel("Signed i
 const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 1200));
 const warmUp = () =>
   idle(async () => {
-    for (const load of Object.values(loaders)) {
-      if (!allowBackgroundRequests) return;
-      await load().catch(() => {});
-    }
+    for (const load of Object.values(loaders)) await load().catch(() => {});
   });
 const whenLoaded = (fn) => (document.readyState === "complete" ? fn() : addEventListener("load", fn));
-// On a direct first visit, the worker must control the page before it can cache a vendor script.
-const offlineSetup = new Promise((resolve) => whenLoaded(async () => {
-  try {
-    if ("serviceWorker" in navigator && window.isSecureContext && location.protocol !== "file:") {
-      const registration = await navigator.serviceWorker.register("sw.js");
-      const worker = registration?.installing || registration?.waiting || registration?.active;
-      if (worker && !navigator.serviceWorker.controller) {
-        const settled = () => {
-          if (worker.state !== "activated" && worker.state !== "redundant") return;
-          worker.removeEventListener("statechange", settled);
-          resolve();
-        };
-        worker.addEventListener("statechange", settled);
-        settled();
-        return;
-      }
-    } else warmUp();
-  } catch { warmUp(); }
-  resolve();
-}));
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost"))
+  whenLoaded(() => navigator.serviceWorker.register("sw.js").catch(warmUp));
+else whenLoaded(warmUp);
