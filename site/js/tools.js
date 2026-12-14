@@ -81,6 +81,7 @@ export const TOOLS = [
 
   // Images
   t("imgcompress", "Image compressor & resizer", "Resize, compress, or convert an image in your browser.", "Images", "px", "images", "jpeg png webp shrink"),
+  t("imgcrop", "Crop, rotate & flip image", "Trim a photo, turn it 90° or mirror it on your device.", "Images", "⤢", "images", "square aspect ratio portrait landscape png jpeg webp"),
   t("whiteboard", "Simple whiteboard", "Sketch, erase, and save a little space for ideas.", "Images", "~", "images", "draw doodle"),
   t("colorpicker", "Color picker & converter", "Explore color values, contrast, and matching shades.", "Images", "rgb", "images", "hex hsl palette colour"),
 

@@ -1,4 +1,4 @@
-import { $, esc, download, fmt, copyButton, clamp } from "./common.js";
+import { $, esc, download, fmt, copyButton, clamp, io, pane } from "./common.js";
 const imgcompress = {
   id: "imgcompress",
   name: "Image compressor & resizer",
@@ -83,6 +83,283 @@ const imgcompress = {
       if (bitmap) bitmap.close();
       if (url) URL.revokeObjectURL(url);
     };
+  },
+};
+const imgcrop = {
+  id: "imgcrop",
+  name: "Crop, rotate & flip image",
+  desc: "Trim a photo, turn it 90° or mirror it on your device.",
+  category: "Images",
+  icon: "⤢",
+  render(root) {
+    const coords = { x: "X", y: "Y", w: "Width", h: "Height" };
+    const ratios = ["1:1", "4:3", "16:9", "3:2", "3:4", "9:16", "2:3"];
+    root.innerHTML = io(
+      pane("in", {
+        title: "Image",
+        tools: '<span class="hint" id="imgcrop-size"></span>',
+        body: `<div class="field"><label for="imgcrop-file">Choose an image</label><input id="imgcrop-file" type="file" accept="image/*"></div>
+          <div class="redact-stage stack">
+            <span id="imgcrop-empty" class="hint">Your image will appear here.</span>
+            <canvas id="imgcrop-canvas" tabindex="0" aria-label="Crop selection" aria-describedby="imgcrop-help imgcrop-status" style="max-block-size: 400px" hidden></canvas>
+          </div>
+          <p id="imgcrop-help" class="hint">Drag to select an area. Drag inside to move it or pull a corner to resize. Arrow keys move the selection by 1 pixel, or 10 with Shift.</p>`,
+        foot: `<button class="button small" id="imgcrop-left">Rotate left</button>
+          <button class="button small" id="imgcrop-right">Rotate right</button>
+          <button class="button small" id="imgcrop-horizontal">Flip horizontal</button>
+          <button class="button small" id="imgcrop-vertical">Flip vertical</button>`,
+      }),
+      pane("out", {
+        title: "Crop settings",
+        tools: '<button class="button small quiet" id="imgcrop-reset">Reset crop</button>',
+        body: `<div class="field"><label for="imgcrop-aspect">Aspect ratio</label><select id="imgcrop-aspect"><option value="free">Free</option>${ratios.map((r) => `<option>${r}</option>`).join("")}</select></div>
+          <div class="grid-two">${Object.entries(coords).map(([key, label]) =>
+            `<div class="field"><label for="imgcrop-${key}">${label} (px)</label><input type="number" id="imgcrop-${key}" min="${key === "x" || key === "y" ? 0 : 1}"></div>`
+          ).join("")}</div>
+          <div class="field"><label for="imgcrop-format">Output format</label><select id="imgcrop-format"><option value="image/png">PNG</option><option value="image/jpeg">JPEG</option><option value="image/webp">WebP</option></select></div>
+          <p class="hint">The download leaves out the original EXIF and GPS data.</p>
+          <div id="imgcrop-error" class="error" role="alert"></div>`,
+        foot: `<button id="imgcrop-download" class="button primary">Download image</button>
+          <span id="imgcrop-status" class="status" role="status"></span>`,
+      }),
+    );
+    const panel = $(root, ".io");
+    const field = (id) => $(panel, "#imgcrop-" + id);
+    const canvas = field("canvas"), ctx = canvas.getContext("2d");
+    const aspect = field("aspect"), save = field("download"), error = field("error");
+    const controls = panel.querySelectorAll("button, select, input[type=number]");
+    let image, width, height, matrix, box, drag, version = 0;
+
+    // Keep the crop in oriented image pixels. Only the preview is scaled.
+    function draw() {
+      const sx = canvas.width / width, sy = canvas.height / height;
+      const x = box.x * sx, y = box.y * sy, w = box.w * sx, h = box.h * sy;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.setTransform(new DOMMatrix().scale(sx, sy).multiply(matrix));
+      ctx.drawImage(image, 0, 0);
+      ctx.restore();
+      ctx.beginPath();
+      ctx.rect(0, 0, canvas.width, canvas.height);
+      ctx.rect(x, y, w, h);
+      ctx.fillStyle = "rgba(0,0,0,.55)";
+      ctx.fill("evenodd");
+      const unit = canvas.width / canvas.getBoundingClientRect().width;
+      ctx.lineWidth = unit;
+      ctx.strokeStyle = "rgba(255,255,255,.6)";
+      ctx.beginPath();
+      for (const t of [1 / 3, 2 / 3]) {
+        ctx.moveTo(x + w * t, y); ctx.lineTo(x + w * t, y + h);
+        ctx.moveTo(x, y + h * t); ctx.lineTo(x + w, y + h * t);
+      }
+      ctx.stroke();
+      ctx.strokeStyle = "#000";
+      ctx.lineWidth = 3 * unit;
+      ctx.strokeRect(x, y, w, h);
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 1.5 * unit;
+      ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = "#fff";
+      ctx.strokeStyle = "#111";
+      const grip = 9 * unit;
+      for (const cx of [x, x + w]) for (const cy of [y, y + h]) {
+        ctx.fillRect(cx - grip / 2, cy - grip / 2, grip, grip);
+        ctx.strokeRect(cx - grip / 2, cy - grip / 2, grip, grip);
+      }
+    }
+    function sync(editing) {
+      box.x = clamp(box.x, 0, width - box.w);
+      box.y = clamp(box.y, 0, height - box.h);
+      for (const key of Object.keys(coords)) {
+        if (key !== editing) field(key).value = box[key];
+      }
+      field("status").textContent = `${box.w} × ${box.h} px at ${box.x}, ${box.y}`;
+      draw();
+    }
+    // Use whole multiples of each ratio so the exported pixels match it exactly.
+    function fit(w, h) {
+      if (aspect.value === "free") return { w: Math.max(1, w), h: Math.max(1, h) };
+      const [a, b] = aspect.value.split(":").map(Number);
+      const n = Math.max(1, Math.floor(Math.min(w / a, h / b)));
+      return { w: n * a, h: n * b };
+    }
+    function setRatio() {
+      const [a, b] = aspect.value === "free" ? [1, 1] : aspect.value.split(":").map(Number);
+      field("w").min = field("w").step = a;
+      field("h").min = field("h").step = b;
+    }
+    function center() {
+      setRatio();
+      const { w, h } = fit(width, height);
+      box = { x: Math.floor((width - w) / 2), y: Math.floor((height - h) / 2), w, h };
+      sync();
+    }
+    aspect.onchange = () => aspect.value === "free" ? setRatio() : center();
+    field("reset").onclick = () => { aspect.value = "free"; center(); };
+    for (const key of Object.keys(coords)) {
+      const input = field(key);
+      input.oninput = () => {
+        const n = Math.round(input.valueAsNumber);
+        if (!Number.isFinite(n)) return;
+        if (key === "x" || key === "y") {
+          box[key] = Math.max(0, n);
+          Object.assign(box, fit(Math.min(box.w, width - box.x), Math.min(box.h, height - box.y)));
+        } else if (aspect.value === "free") {
+          box[key] = clamp(n, 1, key === "w" ? width : height);
+        } else {
+          const w = key === "w" ? Math.min(width, n) : width;
+          const h = key === "h" ? Math.min(height, n) : height;
+          Object.assign(box, fit(w, h));
+        }
+        sync(key);
+      };
+      input.onblur = () => { if (image) sync(); };
+    }
+    function resizePreview() {
+      const scale = 1400 / Math.max(width, height);
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      field("size").textContent = `${width} × ${height} px`;
+      for (const option of aspect.options) {
+        if (option.value === "free") continue;
+        const [a, b] = option.value.split(":").map(Number);
+        option.disabled = a > width || b > height;
+      }
+    }
+    function transform(values, turn = false) {
+      const change = new DOMMatrix(values);
+      matrix = change.multiply(matrix);
+      const p = change.transformPoint(box);
+      const q = change.transformPoint({ x: box.x + box.w, y: box.y + box.h });
+      box.x = Math.min(p.x, q.x);
+      box.y = Math.min(p.y, q.y);
+      if (turn) {
+        [width, height] = [height, width];
+        [box.w, box.h] = [box.h, box.w];
+        aspect.value = aspect.value.split(":").reverse().join(":");
+        setRatio();
+        resizePreview();
+      }
+      sync();
+    }
+    field("left").onclick = () => transform([0, -1, 1, 0, 0, width], true);
+    field("right").onclick = () => transform([0, 1, -1, 0, height, 0], true);
+    field("horizontal").onclick = () => transform([-1, 0, 0, 1, width, 0]);
+    field("vertical").onclick = () => transform([1, 0, 0, -1, 0, height]);
+    function point(e) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: clamp(Math.round((e.clientX - rect.left) * width / rect.width), 0, width),
+        y: clamp(Math.round((e.clientY - rect.top) * height / rect.height), 0, height),
+      };
+    }
+    canvas.onpointerdown = (e) => {
+      if (!image || e.button !== 0 || drag) return;
+      canvas.focus({ preventScroll: true });
+      canvas.setPointerCapture(e.pointerId);
+      const p = point(e);
+      const radius = 14 * width / canvas.getBoundingClientRect().width;
+      const right = box.x + box.w, bottom = box.y + box.h;
+      const cornerX = p.x < box.x + box.w / 2 ? box.x : right;
+      const cornerY = p.y < box.y + box.h / 2 ? box.y : bottom;
+      const corner = Math.abs(p.x - cornerX) <= radius && Math.abs(p.y - cornerY) <= radius;
+      const inside = p.x >= box.x && p.x <= right && p.y >= box.y && p.y <= bottom;
+      const move = inside && !corner && (box.w < width || box.h < height);
+      // Corner drags resize about the opposite corner. Outside drags start a new crop.
+      drag = {
+        id: e.pointerId, move, original: { ...box },
+        x: corner ? box.x + right - cornerX : p.x,
+        y: corner ? box.y + bottom - cornerY : p.y,
+      };
+    };
+    canvas.onpointermove = (e) => {
+      if (drag?.id !== e.pointerId) return;
+      const p = point(e), dx = p.x - drag.x, dy = p.y - drag.y;
+      if (drag.move) {
+        box.x = drag.original.x + dx;
+        box.y = drag.original.y + dy;
+      } else {
+        const { w, h } = fit(Math.abs(dx), Math.abs(dy));
+        box = { x: drag.x - (dx < 0 ? w : 0), y: drag.y - (dy < 0 ? h : 0), w, h };
+      }
+      sync();
+    };
+    canvas.onpointercancel = (e) => {
+      if (drag?.id === e.pointerId) { box = drag.original; drag = null; sync(); }
+    };
+    canvas.onpointerup = canvas.onlostpointercapture = (e) => {
+      if (drag?.id === e.pointerId) drag = null;
+    };
+    canvas.onkeydown = (e) => {
+      const step = e.shiftKey ? 10 : 1;
+      const delta = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+      if (!delta || !image) return;
+      e.preventDefault();
+      box.x += delta[0];
+      box.y += delta[1];
+      sync();
+    };
+
+    function clear() {
+      version++;
+      image?.close();
+      image = drag = null;
+      controls.forEach((control) => { control.disabled = true; });
+      canvas.hidden = true;
+      field("empty").hidden = false;
+      field("size").textContent = field("status").textContent = error.textContent = "";
+      for (const key of Object.keys(coords)) field(key).value = "";
+    }
+    clear();
+    field("file").onchange = async (e) => {
+      clear();
+      const file = e.target.files[0], current = version;
+      if (!file) return;
+      try {
+        const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+        if (current !== version) { bitmap.close(); return; }
+        image = bitmap;
+        width = bitmap.width;
+        height = bitmap.height;
+        matrix = new DOMMatrix();
+        controls.forEach((control) => { control.disabled = false; });
+        field("empty").hidden = true;
+        canvas.hidden = false;
+        aspect.value = "free";
+        resizePreview();
+        center();
+      } catch {
+        if (current === version) { clear(); error.textContent = "Choose a valid image supported by your browser."; }
+      }
+    };
+    save.onclick = async () => {
+      const current = version, type = field("format").value;
+      const name = field("file").files[0].name.replace(/\.[^.]+$/, "");
+      save.disabled = true;
+      error.textContent = "";
+      try {
+        const out = document.createElement("canvas");
+        out.width = box.w;
+        out.height = box.h;
+        const target = out.getContext("2d");
+        if (type === "image/jpeg") {
+          target.fillStyle = "#fff";
+          target.fillRect(0, 0, out.width, out.height);
+        }
+        target.setTransform(new DOMMatrix().translate(-box.x, -box.y).multiply(matrix));
+        target.drawImage(image, 0, 0);
+        const blob = await new Promise((resolve) => out.toBlob(resolve, type, 0.92));
+        if (current !== version) return;
+        if (blob?.type !== type) throw Error("Export failed");
+        const ext = type === "image/jpeg" ? "jpg" : type.split("/")[1];
+        download(blob, `${name}-cropped.${ext}`, type);
+      } catch {
+        if (current === version) error.textContent = "Could not save this crop. Try a smaller area or another format.";
+      } finally {
+        if (current === version) save.disabled = false;
+      }
+    };
+    return clear;
   },
 };
 const whiteboard = {
@@ -328,4 +605,4 @@ const colorpicker = {
     apply([58, 128, 103]);
   },
 };
-export const imageTools = [imgcompress, whiteboard, colorpicker];
+export const imageTools = [imgcompress, imgcrop, whiteboard, colorpicker];
