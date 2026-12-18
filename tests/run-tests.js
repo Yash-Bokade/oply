@@ -464,6 +464,45 @@ t('pdfunlock', async p => {
 });
 t('pdfmerge', async p => { await p.setInputFiles('#pdfmerge-files',[path.join(FX,'a.pdf'),path.join(FX,'b.pdf')]); const [d]=await Promise.all([p.waitForEvent('download').catch(()=>null), click(p,'pdfmerge-run')]); await p.waitForTimeout(800); has(await txt(p,'pdfmerge-result'),'5'); if(d){await d.saveAs('/tmp/merged.pdf'); has(fs.readFileSync('/tmp/merged.pdf','latin1').slice(0,5),'%PDF');} });
 t('pdfsplit', async p => { await p.setInputFiles('#pdfsplit-file', path.join(FX,'a.pdf')); await fill(p,'pdfsplit-ranges','1-2'); await Promise.all([p.waitForEvent('download').catch(()=>null), click(p,'pdfsplit-run')]); await p.waitForTimeout(800); has(await txt(p,'pdfsplit-result'),'2'); });
+t('pdftext', async p => {
+  const out = () => val(p, 'pdftext-output');
+  const run = async () => { await click(p, 'pdftext-run'); await p.waitForFunction(() => !document.querySelector('#pdftext-run').disabled && !/Reading/.test(document.querySelector('#pdftext-result').textContent)); };
+  await p.setInputFiles('#pdftext-file', path.join(FX, 'text.pdf')); await run();
+  // "world" is drawn before "Hello" in the fixture, so this checks x ordering; the big y jumps become blank lines.
+  eq(await out(), '--- Page 1 ---\nQuarterly report\n\nHello world\nSecond line\n\nNew paragraph\n\n--- Page 2 ---\nPage two text\n\n--- Page 3 ---\n\n\n--- Page 4 ---\nPage four text', 'all pages');
+  has(await txt(p, 'pdftext-result'), 'No text found on page 3'); eq(await p.locator('#pdftext-scanned a').getAttribute('href'), '#/tool/ocr', 'OCR link');
+  await fill(p, 'pdftext-ranges', '2,4'); await p.uncheck('#pdftext-sep'); await run();
+  eq(await out(), 'Page two text\n\nPage four text', 'range without separators');
+  eq(await p.locator('#pdftext-scanned').count(), 0, 'no OCR hint when every page has text');
+  const [d] = await Promise.all([p.waitForEvent('download'), click(p, 'pdftext-download')]);
+  eq(d.suggestedFilename(), 'text.txt'); eq(fs.readFileSync(await d.path(), 'utf8'), 'Page two text\n\nPage four text', 'downloaded text');
+  await p.context().grantPermissions(['clipboard-read', 'clipboard-write']); await p.click('[data-copy=pdftext-output]');
+  eq((await p.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n'), 'Page two text\n\nPage four text', 'copied text');
+  await fill(p, 'pdftext-ranges', '9'); await run(); has(await txt(p, 'pdftext-error'), 'Pages must be between 1 and 4');
+  await fill(p, 'pdftext-ranges', ''); await p.setInputFiles('#pdftext-file', path.join(FX, 'locked.pdf')); await run();
+  eq(await p.locator('#pdftext-error a').getAttribute('href'), '#/tool/pdfunlock', 'Unlock PDF link'); eq(await out(), '', 'no text from a locked PDF');
+});
+t('pdfcompress', async p => {
+  const { PDFDocument, PDFArray, decodePDFRawStream } = require('../site/vendor/pdf-lib.min.js');
+  const requests = []; const origin = new URL(p.url()).origin;
+  const onRequest = req => { if (new URL(req.url()).origin !== origin) requests.push(req.url()); }; p.on('request', onRequest);
+  const fixture = path.join(FX, 'big-photo.pdf');
+  await p.setInputFiles('#pdfcompress-file', fixture);
+  await click(p, 'pdfcompress-run'); await p.waitForSelector('#pdfcompress-download');
+  has(await txt(p, 'pdfcompress-result'), '% smaller');
+  const [d] = await Promise.all([p.waitForEvent('download'), click(p, 'pdfcompress-download')]);
+  eq(d.suggestedFilename(), 'big-photo-compressed.pdf');
+  const before = fs.readFileSync(fixture), after = fs.readFileSync(await d.path());
+  if (after.length >= before.length) throw Error(`not smaller: ${before.length} -> ${after.length}`);
+  const a = await PDFDocument.load(before), b = await PDFDocument.load(after);
+  eq(b.getPageCount(), a.getPageCount(), 'page count');
+  const ops = pdf => pdf.getPages().map(pg => { const c = pg.node.Contents(); return (c instanceof PDFArray ? c.asArray() : [c]).map(s => Buffer.from(decodePDFRawStream(pdf.context.lookup(s)).decode()).toString('latin1')).join(''); }).join('|');
+  eq(ops(b), ops(a), 'page content (text) unchanged');
+  await p.setInputFiles('#pdfcompress-file', path.join(FX, 'locked.pdf'));
+  await click(p, 'pdfcompress-run'); await p.waitForSelector('#pdfcompress-error:not(:empty)');
+  has(await txt(p, 'pdfcompress-error'), 'encrypted');
+  p.off('request', onRequest); eq(requests.length, 0, 'external requests');
+});
 t('pdfwatermark', async p => {
   const { PDFDocument, PDFArray, decodePDFRawStream } = require('../site/vendor/pdf-lib.min.js');
   await p.waitForFunction(() => !!navigator.serviceWorker.controller);
@@ -520,6 +559,33 @@ t('pdfmeta', async p => {
   eq(clean.getPageCount(), original.getPageCount(), 'page count');
   await p.setInputFiles('#pdfmeta-file', f); await p.waitForFunction(() => !document.querySelector('#pdfmeta-run').disabled);
   has(await txt(p, 'pdfmeta-output'), 'No metadata found'); eq(requests.length, 0, 'external requests'); p.off('request', onRequest);
+});
+t('pdforganize', async p => {
+  const requests = []; const onRequest = r => { if (!r.url().startsWith(new URL(p.url()).origin)) requests.push(r.url()); }; p.on('request', onRequest);
+  const act = (name) => p.click(`#pdforganize-list button[aria-label="${name}"]`);
+  const rows = () => p.locator('#pdforganize-list li span').allTextContents();
+  // an encrypted PDF is refused with a pointer to the right tool
+  await p.setInputFiles('#pdforganize-file', path.join(FX, 'locked.pdf')); await p.waitForFunction(() => document.querySelector('#pdforganize-error').textContent);
+  has(await txt(p, 'pdforganize-error'), 'encrypted'); eq(await p.locator('#pdforganize-run').isDisabled(), true, 'run disabled');
+  // a broken file is refused too
+  await p.setInputFiles('#pdforganize-file', { name: 'broken.pdf', mimeType: 'application/pdf', buffer: Buffer.from('not a pdf') }); await p.waitForFunction(() => /Could not read/.test(document.querySelector('#pdforganize-error').textContent));
+  // three pages, 200, 300 and 400 points wide: move page 3 up, rotate page 1 twice, delete page 2
+  await p.setInputFiles('#pdforganize-file', path.join(FX, 'pages.pdf')); await p.waitForFunction(() => !document.querySelector('#pdforganize-run').disabled);
+  eq(JSON.stringify(await rows()), '["Page 1","Page 2","Page 3"]', 'rows'); eq(await txt(p, 'pdforganize-error'), '', 'error cleared');
+  await act('Move page 3 up'); eq(JSON.stringify(await rows()), '["Page 1","Page 3","Page 2"]', 'after move');
+  eq(await p.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Move page 3 up', 'focus stays on the moved page');
+  await p.keyboard.press('Enter'); eq(JSON.stringify(await rows()), '["Page 3","Page 1","Page 2"]', 'keyboard move'); await act('Move page 3 down');
+  await act('Rotate page 1 90° clockwise'); await act('Rotate page 1 90° clockwise'); await act('Delete page 2');
+  eq(JSON.stringify(await rows()), '["Page 1, rotated 180°","Page 3"]', 'after rotate and delete'); has(await txt(p, 'pdforganize-result'), 'Deleted page 2');
+  const [d] = await Promise.all([p.waitForEvent('download'), click(p, 'pdforganize-run')]); eq(d.suggestedFilename(), 'pages-organized.pdf');
+  const f = '/tmp/pages-organized.pdf'; await d.saveAs(f);
+  const { PDFDocument } = require('../site/vendor/pdf-lib.min.js');
+  const out = await PDFDocument.load(fs.readFileSync(f));
+  eq(JSON.stringify(out.getPages().map(page => [page.getWidth(), page.getRotation().angle])), '[[200,180],[400,0]]', 'order and rotation');
+  eq((await PDFDocument.load(fs.readFileSync(path.join(FX, 'pages.pdf')))).getPageCount(), 3, 'original unchanged');
+  // the last page can't be deleted
+  await act('Delete page 3'); await act('Delete page 1'); has(await txt(p, 'pdforganize-error'), 'at least one page'); eq((await rows()).length, 1, 'one page left');
+  eq(requests.length, 0, 'external requests'); p.off('request', onRequest);
 });
 t('img2pdf', async p => { await p.setInputFiles('#img2pdf-files', [path.join(FX,'photo.jpg'),path.join(FX,'photo.png')]); await click(p,'img2pdf-run'); await p.waitForSelector('#img2pdf-download'); const [d]=await Promise.all([p.waitForEvent('download',{timeout:8000}), click(p,'img2pdf-download')]); await d.saveAs('/tmp/i2p.pdf'); has(fs.readFileSync('/tmp/i2p.pdf','latin1').slice(0,5),'%PDF'); });
 t('ocr', async p => { await p.setInputFiles('#ocr-file', path.join(FX,'ocr.png')); await click(p,'ocr-run'); await p.waitForFunction(()=>/hello/i.test((document.getElementById('ocr-output').value||document.getElementById('ocr-output').textContent)),null,{timeout:90000}); has((await txt(p,'ocr-output')).toUpperCase(),'POCKET'); });

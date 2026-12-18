@@ -456,6 +456,8 @@ SOFTWARE.
 
 =================== English language data (Tesseract tessdata_best, Apache-2.0) — see the Apache-2.0 text in the tesseract.js section above.
 
+=================== PDF.js (pdfjs-dist) 6.5.438 (Apache-2.0) — Copyright Mozilla Foundation. Files: vendor/pdfjs/pdf.min.js and vendor/pdfjs/pdf.worker.min.js (legacy build, unmodified; renamed from .mjs so plain static servers send a JavaScript MIME type). See the Apache-2.0 text in the tesseract.js section above.
+
 =================== Components embedded inside pdf-lib.min.js
 - pako (Nodeca), deflate/inflate: dual-licensed MIT and zlib.
   Copyright (C) 2014-2017 by Vitaly Puzrin and Andrei Tuputcin.
